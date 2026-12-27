@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Erzeugt die Stats-Karte (hell und dunkel) für das GitHub-Profil.
+
+Token kommen nur aus der Umgebung: STATS_TOKEN (optional, zählt private Repos
+mit) oder GITHUB_TOKEN. Action-Logs sind öffentlich, deshalb enthalten Ausgaben
+nie Token, Repo-Namen oder URLs.
+"""
+
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+# --- Config ------------------------------------------------------------------
+
+USER = "Jer0m3"
+AUTHORS = {"Fingon", "Jerome Haas"}  # exakter Abgleich mit Autorname oder E-Mail
+INCLUDE_FORKS = True
+ALL_BRANCHES = False  # True zählt Squash-Merges doppelt
+EXCLUDE_REPOS = {"Jer0m3"}
+EXCLUDE_FILES = {  # Muster für den Dateinamen ohne Pfad, Groß/Klein egal
+    # Lockfiles
+    "*.lock", "*.lockb", "*-lock.json", "*-lock.yaml", "*.lock.json",
+    "npm-shrinkwrap.json", "go.sum", ".terraform.lock.hcl",
+    # minifiziert
+    "*.min.js", "*.min.mjs", "*.min.css", "*.min.html", "*.min.js.map", "*.min.css.map",
+    # SVGs
+    "*.svg",
+}
+
+# -----------------------------------------------------------------------------
+
+API = "https://api.github.com"
+OUT_DIR = Path(__file__).resolve().parent / "profile"
+
+THEMES = {
+    "light": {"text": "#1f2328", "label": "#59636e", "add": "#1a7f37", "del": "#d1242f"},
+    "dark": {"text": "#f0f6fc", "label": "#9198a1", "add": "#3fb950", "del": "#f85149"},
+}
+
+
+class StatsError(Exception):
+    """Fehler, dessen Text gefahrlos im öffentlichen Log stehen darf."""
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib würde den Authorization-Header sonst an das Umleitungsziel mitschicken."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def api(path, token, **params):
+    req = urllib.request.Request(
+        f"{API}{path}?{urllib.parse.urlencode(params)}",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "profile-stats",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with OPENER.open(req, timeout=30) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as err:
+        raise StatsError(f"GitHub-API antwortet mit HTTP {err.code}") from None
+    except (OSError, ValueError):
+        raise StatsError("GitHub-API nicht erreichbar oder Antwort unlesbar") from None
+
+
+def list_repos(token, private):
+    """Eigene Repos ohne Duplikate; private nur mit STATS_TOKEN."""
+    sources = [(f"/users/{USER}/repos", {"type": "owner"})]
+    if private:
+        sources.append(("/user/repos", {"affiliation": "owner"}))
+    repos = {}
+    for path, params in sources:
+        page = 1
+        while True:
+            batch = api(path, token, per_page=100, page=page, **params)
+            repos.update((repo["id"], repo) for repo in batch)
+            if len(batch) < 100:
+                break
+            page += 1
+    selected = [
+        repo["full_name"]
+        for repo in repos.values()
+        if repo["owner"]["login"].lower() == USER.lower()
+        and repo["name"] not in EXCLUDE_REPOS
+        and (INCLUDE_FORKS or not repo["fork"])
+    ]
+    if not selected:
+        raise StatsError("Keine Repos gefunden")
+    return selected
+
+
+def search_count(token, query):
+    result = api("/search/issues", token, q=query, per_page=1)
+    if result["incomplete_results"]:
+        raise StatsError("Suchergebnis ist unvollständig")
+    return result["total_count"]
+
+
+def git_env(token):
+    """Umgebung ohne Nutzer-Config; das Token steht nur hier, nicht in Argumenten."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_") and key not in ("STATS_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")
+    }
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_CONFIG_COUNT="2",
+        GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader",
+        GIT_CONFIG_VALUE_0=f"Authorization: Basic {basic}",
+        GIT_CONFIG_KEY_1="http.followRedirects",
+        GIT_CONFIG_VALUE_1="false",
+    )
+    return env
+
+
+def git(args, env):
+    # stderr enthält Repo-Namen und wird deshalb nie ausgegeben.
+    try:
+        proc = subprocess.run(["git", *args], env=env, capture_output=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired):
+        raise StatsError(f"git {args[0]} nicht ausführbar oder Zeitlimit erreicht") from None
+    if proc.returncode != 0:
+        raise StatsError(f"git {args[0]} endet mit Code {proc.returncode}")
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def excluded(path):
+    name = path.rsplit("/", 1)[-1].lower()
+    return any(fnmatchcase(name, pattern) for pattern in EXCLUDE_FILES)
+
+
+def parse_numstat(blob):
+    """Summiert `--numstat -z`: 'add\\tdel\\tpfad\\0', bei Umbenennungen
+    'add\\tdel\\t\\0alt\\0neu\\0'."""
+    added = removed = 0
+    fields = iter(blob.split("\0"))
+    for field in fields:
+        field = field.lstrip("\n")
+        if not field:
+            continue
+        try:
+            plus, minus, path = field.split("\t", 2)
+            if not path:
+                next(fields)
+                path = next(fields)
+            if plus == "-" or excluded(path):  # "-" steht für Binärdateien
+                continue
+            added += int(plus)
+            removed += int(minus)
+        except (ValueError, StopIteration):
+            raise StatsError("Ausgabe von git log nicht lesbar") from None
+    return added, removed
+
+
+def repo_commits(full_name, target, env):
+    """Eigene Commits eines Repos als {sha: (hinzugefügt, entfernt)}."""
+    clone = ["clone", "--bare", "--quiet", "--no-tags"]
+    if not ALL_BRANCHES:
+        clone.append("--single-branch")
+    git([*clone, f"https://github.com/{full_name}.git", target], env)
+
+    repo = f"--git-dir={target}"
+    if not git([repo, "for-each-ref", "--count=1", "refs/heads"], env).strip():
+        return {}  # leeres Repo
+    log = git(
+        [repo, "log", "--branches" if ALL_BRANCHES else "HEAD",
+         "--numstat", "-z", "--format=%x01%H%x02%an%x02%ae%x02"],
+        env,
+    )
+    commits = {}
+    for entry in log.split("\x01")[1:]:
+        sha, name, email, blob = entry.split("\x02", 3)
+        if name in AUTHORS or email in AUTHORS:
+            commits[sha] = parse_numstat(blob)
+    return commits
+
+
+def collect(token, private):
+    # Ohne STATS_TOKEN nur Öffentliches zählen, auch wenn das Token mehr sehen darf.
+    scope = "" if private else " is:public"
+    stats = {
+        "prs": search_count(token, f"author:{USER} type:pr{scope}"),
+        "merged": search_count(token, f"author:{USER} type:pr is:merged{scope}"),
+        "issues": search_count(token, f"author:{USER} type:issue{scope}"),
+    }
+    commits = {}
+    env = git_env(token)
+    with tempfile.TemporaryDirectory(prefix="stats-") as tmp:
+        for index, full_name in enumerate(list_repos(token, private)):
+            commits.update(repo_commits(full_name, os.path.join(tmp, str(index)), env))
+    stats["commits"] = len(commits)
+    stats["added"] = sum(added for added, _ in commits.values())
+    stats["removed"] = sum(removed for _, removed in commits.values())
+    return stats
+
+
+def number(value):
+    return f"{value:,}".replace(",", ".")
+
+
+def cells(stats):
+    return [
+        (number(stats["commits"]), "Commits", "text"),
+        ("+" + number(stats["added"]), "Zeilen hinzugefügt", "add"),
+        ("−" + number(stats["removed"]), "Zeilen entfernt", "del"),
+        (number(stats["prs"]), "Pull Requests", "text"),
+        (number(stats["merged"]), "davon gemergt", "text"),
+        (number(stats["issues"]), "Issues eröffnet", "text"),
+    ]
+
+
+def render(stats, theme):
+    items = cells(stats)
+    # Spalten wachsen mit, damit sich sehr große Zahlen nicht überlappen.
+    col, row = max(180, 19 * max(len(value) for value, _, _ in items)), 76
+    width, height = 3 * col, 2 * row
+    summary = ", ".join(f"{value} {label}" for value, label, _ in items)
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}" role="img" aria-label="{summary}">',
+        "<style>",
+        "text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', "
+        "Helvetica, Arial, sans-serif; }",
+        ".n { font-size: 28px; font-weight: 600; }",
+        f".l {{ font-size: 13px; fill: {theme['label']}; }}",
+        "</style>",
+    ]
+    for index, (value, label, color) in enumerate(items):
+        x, y = 4 + index % 3 * col, index // 3 * row
+        lines.append(f'<text class="n" x="{x}" y="{y + 34}" fill="{theme[color]}">{value}</text>')
+        lines.append(f'<text class="l" x="{x}" y="{y + 55}">{label}</text>')
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n"
+
+
+def write_cards(stats):
+    """Erst beide Dateien vollständig schreiben, dann beide ersetzen."""
+    OUT_DIR.mkdir(exist_ok=True)
+    pending = []
+    try:
+        for name, theme in THEMES.items():
+            target = OUT_DIR / f"stats-{name}.svg"
+            temp = target.with_suffix(".tmp")
+            pending.append((temp, target))
+            temp.write_text(render(stats, theme), encoding="utf-8")
+        for temp, target in pending:
+            temp.replace(target)
+    finally:
+        for temp, _ in pending:
+            temp.unlink(missing_ok=True)
+
+
+def main():
+    stats_token = os.environ.get("STATS_TOKEN", "").strip()
+    token = stats_token or os.environ.get("GITHUB_TOKEN", "").strip()
+    try:
+        if not token:
+            raise StatsError("Weder STATS_TOKEN noch GITHUB_TOKEN gesetzt")
+        stats = collect(token, private=bool(stats_token))
+        write_cards(stats)
+    except StatsError as err:
+        print(f"Fehler: {err}. SVGs bleiben unverändert.", file=sys.stderr)
+        return 1
+    except Exception as err:  # Traceback könnte Repo-Namen enthalten
+        print(f"Unerwarteter Fehler: {type(err).__name__}", file=sys.stderr)
+        return 1
+    print(" | ".join(f"{label}: {value}" for value, label, _ in cells(stats)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
