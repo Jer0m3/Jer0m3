@@ -215,17 +215,17 @@ def collect(token, private):
 
 
 def number(value):
-    return f"{value:,}".replace(",", ".")
+    return f"{value:,}"
 
 
 def cells(stats):
     return [
         (number(stats["commits"]), "Commits", "text"),
-        ("+" + number(stats["added"]), "Zeilen hinzugefügt", "add"),
-        ("−" + number(stats["removed"]), "Zeilen entfernt", "del"),
-        (number(stats["prs"]), "Pull Requests", "text"),
-        (number(stats["merged"]), "davon gemergt", "text"),
-        (number(stats["issues"]), "Issues eröffnet", "text"),
+        ("+" + number(stats["added"]), "Lines added", "add"),
+        ("−" + number(stats["removed"]), "Lines removed", "del"),
+        (number(stats["prs"]), "Pull requests", "text"),
+        (number(stats["merged"]), "PRs merged", "text"),
+        (number(stats["issues"]), "Issues opened", "text"),
     ]
 
 
