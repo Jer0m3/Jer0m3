@@ -13,6 +13,8 @@ on:
 permissions:
   contents: write
   issues: write
+  # Ohne dieses Recht zählt die Suche mit github.token Issues statt PRs.
+  pull-requests: read
 
 concurrency:
   group: stats
