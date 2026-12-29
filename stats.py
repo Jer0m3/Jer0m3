@@ -7,11 +7,15 @@ nie Token, Repo-Namen oder URLs.
 """
 
 import base64
+import http.client
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +42,7 @@ EXCLUDE_FILES = {  # Muster für den Dateinamen ohne Pfad, Groß/Klein egal
 # -----------------------------------------------------------------------------
 
 API = "https://api.github.com"
+RETRY_WAITS = (5, 20)  # Sekunden vor dem zweiten und dritten Versuch
 OUT_DIR = Path(__file__).resolve().parent / "profile"
 
 THEMES = {
@@ -70,13 +75,17 @@ def api(path, token, **params):
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    try:
-        with OPENER.open(req, timeout=30) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as err:
-        raise StatsError(f"GitHub-API antwortet mit HTTP {err.code}") from None
-    except (OSError, ValueError):
-        raise StatsError("GitHub-API nicht erreichbar oder Antwort unlesbar") from None
+    for wait in (*RETRY_WAITS, None):
+        try:
+            with OPENER.open(req, timeout=30) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as err:
+            if wait is None or (err.code < 500 and err.code != 429):
+                raise StatsError(f"GitHub-API antwortet mit HTTP {err.code}") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            if wait is None:
+                raise StatsError("GitHub-API nicht erreichbar oder Antwort unlesbar") from None
+        time.sleep(wait)
 
 
 def list_repos(token, private):
@@ -106,10 +115,13 @@ def list_repos(token, private):
 
 
 def search_count(token, query):
-    result = api("/search/issues", token, q=query, per_page=1)
-    if result["incomplete_results"]:
-        raise StatsError("Suchergebnis ist unvollständig")
-    return result["total_count"]
+    for wait in (*RETRY_WAITS, None):
+        result = api("/search/issues", token, q=query, per_page=1)
+        if not result["incomplete_results"]:
+            return result["total_count"]
+        if wait is not None:
+            time.sleep(wait)
+    raise StatsError("Suchergebnis ist unvollständig")
 
 
 def git_env(token):
@@ -177,7 +189,15 @@ def repo_commits(full_name, target, env):
     clone = ["clone", "--bare", "--quiet", "--no-tags"]
     if not ALL_BRANCHES:
         clone.append("--single-branch")
-    git([*clone, f"https://github.com/{full_name}.git", target], env)
+    for wait in (*RETRY_WAITS, None):
+        try:
+            git([*clone, f"https://github.com/{full_name}.git", target], env)
+            break
+        except StatsError:
+            if wait is None:
+                raise
+            shutil.rmtree(target, ignore_errors=True)
+            time.sleep(wait)
 
     repo = f"--git-dir={target}"
     if not git([repo, "for-each-ref", "--count=1", "refs/heads"], env).strip():
@@ -253,6 +273,51 @@ def render(stats, theme):
     return "\n".join(lines) + "\n"
 
 
+def previous_values():
+    """Zahlen der letzten Karte als {Label: Wert}, leer ohne lesbare Karte."""
+    try:
+        svg = (OUT_DIR / "stats-light.svg").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    summary = re.search(r'aria-label="([^"]*)"', svg)
+    if not summary:
+        return {}
+    pairs = re.findall(r"(\d[\d,]*) ([A-Za-z ]+)", summary[1])
+    return {label: int(value.replace(",", "")) for value, label in pairs}
+
+
+def changed_values(old, stats):
+    """Geänderte Zahlen als [(Label, alt, neu)]; unbekannte Labels zählen nicht."""
+    values = [(label, int(re.sub(r"\D", "", value))) for value, label, _ in cells(stats)]
+    return [(label, old[label], new) for label, new in values if new != old.get(label, new)]
+
+
+def check_plausible(changes):
+    """Ein Einbruch spricht eher für ein kaputtes Token als für echte Zahlen."""
+    for label, before, after in changes:
+        if before - after >= 10 and after < before / 2:
+            raise StatsError(
+                f"{label} fällt von {number(before)} auf {number(after)}. "
+                "STATS_TOKEN prüfen; falls es stimmt, Workflow manuell mit 'force' starten"
+            )
+
+
+def describe_changes(changes):
+    """Zum Beispiel 'Commits +1 (21) · Pull requests +4 (10)', leer ohne Änderung."""
+    return " · ".join(
+        f"{label} {after - before:+,} ({number(after)})".replace("-", "−")
+        for label, before, after in changes
+    )
+
+
+def write_output(changes):
+    """Reicht die Änderungen an die nächsten Schritte des Workflows weiter."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(f"changes={changes}\n")
+
+
 def write_cards(stats):
     """Erst beide Dateien vollständig schreiben, dann beide ersetzen."""
     OUT_DIR.mkdir(exist_ok=True)
@@ -277,7 +342,12 @@ def main():
         if not token:
             raise StatsError("Weder STATS_TOKEN noch GITHUB_TOKEN gesetzt")
         stats = collect(token, private=bool(stats_token))
+        changed = changed_values(previous_values(), stats)
+        if os.environ.get("FORCE") != "true":
+            check_plausible(changed)
+        changes = describe_changes(changed)
         write_cards(stats)
+        write_output(changes)
     except StatsError as err:
         print(f"Fehler: {err}. SVGs bleiben unverändert.", file=sys.stderr)
         return 1
@@ -285,6 +355,7 @@ def main():
         print(f"Unerwarteter Fehler: {type(err).__name__}", file=sys.stderr)
         return 1
     print(" | ".join(f"{label}: {value}" for value, label, _ in cells(stats)))
+    print(f"Änderungen: {changes or 'keine'}")
     return 0
 
 
