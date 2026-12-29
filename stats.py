@@ -161,27 +161,38 @@ def excluded(path):
     return any(fnmatchcase(name, pattern) for pattern in EXCLUDE_FILES)
 
 
-def parse_numstat(blob):
-    """Summiert `--numstat -z`: 'add\\tdel\\tpfad\\0', bei Umbenennungen
+def parse_log(log):
+    """Eigene Commits aus `git log --numstat -z` als {sha: (hinzugefügt, entfernt)}.
+
+    Getrennt wird nur an NUL, denn das kann weder in Namen noch in Pfaden stehen.
+    Andere Trennzeichen könnten fremde Commits in Forks fälschen. Auf den Kopf
+    'sha\\0name\\0email\\0' folgen Zeilen 'add\\tdel\\tpfad\\0', bei Umbenennungen
     'add\\tdel\\t\\0alt\\0neu\\0'."""
-    added = removed = 0
-    fields = iter(blob.split("\0"))
-    for field in fields:
-        field = field.lstrip("\n")
-        if not field:
-            continue
-        try:
+    commits = {}
+    sha = None
+    fields = iter(log.split("\0"))
+    try:
+        for field in fields:
+            field = field.lstrip("\n")
+            if not field:
+                continue
+            if "\t" not in field:
+                name, email = next(fields), next(fields)
+                sha = field if name in AUTHORS or email in AUTHORS else None
+                if sha:
+                    commits[sha] = (0, 0)
+                continue
             plus, minus, path = field.split("\t", 2)
             if not path:
                 next(fields)
                 path = next(fields)
-            if plus == "-" or excluded(path):  # "-" steht für Binärdateien
+            if sha is None or plus == "-" or excluded(path):  # "-" steht für Binärdateien
                 continue
-            added += int(plus)
-            removed += int(minus)
-        except (ValueError, StopIteration):
-            raise StatsError("Ausgabe von git log nicht lesbar") from None
-    return added, removed
+            added, removed = commits[sha]
+            commits[sha] = (added + int(plus), removed + int(minus))
+    except (ValueError, StopIteration):
+        raise StatsError("Ausgabe von git log nicht lesbar") from None
+    return commits
 
 
 def repo_commits(full_name, target, env):
@@ -204,15 +215,10 @@ def repo_commits(full_name, target, env):
         return {}  # leeres Repo
     log = git(
         [repo, "log", "--branches" if ALL_BRANCHES else "HEAD",
-         "--numstat", "-z", "--format=%x01%H%x02%an%x02%ae%x02"],
+         "--numstat", "-z", "--format=%H%x00%an%x00%ae%x00"],
         env,
     )
-    commits = {}
-    for entry in log.split("\x01")[1:]:
-        sha, name, email, blob = entry.split("\x02", 3)
-        if name in AUTHORS or email in AUTHORS:
-            commits[sha] = parse_numstat(blob)
-    return commits
+    return parse_log(log)
 
 
 def collect(token, private):
