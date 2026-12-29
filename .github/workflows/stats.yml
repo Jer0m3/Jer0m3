@@ -4,9 +4,15 @@ on:
   schedule:
     - cron: "23 4 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: Karte auch bei stark gefallenen Zahlen schreiben
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: stats
@@ -17,21 +23,74 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Neuester Stand statt Auslöse-Commit, sonst scheitert der Push bei "Re-run".
+          ref: ${{ github.ref_name }}
 
       - name: Karte erzeugen
+        id: stats
         env:
           GITHUB_TOKEN: ${{ github.token }}
           STATS_TOKEN: ${{ secrets.STATS_TOKEN }}
+          FORCE: ${{ inputs.force }}
         run: python3 stats.py
 
       - name: Geänderte SVGs committen
+        env:
+          CHANGES: ${{ steps.stats.outputs.changes }}
         run: |
+          message="Stats aktualisieren${CHANGES:+: $CHANGES}"
           git add profile/stats-light.svg profile/stats-dark.svg
           if git diff --cached --quiet; then
-            echo "Keine Änderung"
-            exit 0
+            # GitHub schaltet Zeitpläne nach 60 Tagen ohne Aktivität im Repo ab.
+            age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+            if [ "$age" -lt 50 ]; then
+              echo "Keine Änderung"
+              exit 0
+            fi
+            message="Zeitplan aktiv halten"
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit --quiet -m "Stats aktualisieren"
-          git push --quiet
+          git commit --quiet --allow-empty -m "$message"
+          for wait in 5 20 0; do
+            if git push --quiet; then
+              exit 0
+            fi
+            sleep "$wait"
+            git pull --quiet --rebase || git rebase --abort || true
+          done
+          echo "Push fehlgeschlagen" >&2
+          exit 1
+
+      # Der Text von "Run succeeded" ist fest. Eine Erwähnung in einem Kommentar
+      # löst dagegen eine eigene Benachrichtigung mit den Zahlen aus.
+      - name: Änderungen melden
+        if: steps.stats.outputs.changes != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          CHANGES: ${{ steps.stats.outputs.changes }}
+          TITLE: Stats-Änderungen
+        run: |
+          # Gibt nur die Ausgabe des erfolgreichen Versuchs weiter.
+          retry() {
+            for wait in 5 20 0; do
+              if out=$("$@"); then
+                printf '%s' "$out"
+                return 0
+              fi
+              sleep "$wait"
+            done
+            return 1
+          }
+          issue=$(retry gh api "repos/$GH_REPO/issues?creator=github-actions%5Bbot%5D&state=all&per_page=100" \
+            --jq 'map(select(.title == env.TITLE and .pull_request == null)) | .[0].number // empty')
+          if [ -z "$issue" ]; then
+            issue=$(retry gh api "repos/$GH_REPO/issues" -f title="$TITLE" \
+              -f body="Hier meldet der Stats-Workflow, was sich geändert hat." --jq .number)
+          fi
+          retry gh api "repos/$GH_REPO/issues/$issue/comments" --silent -f body="$CHANGES
+
+          @$OWNER"
