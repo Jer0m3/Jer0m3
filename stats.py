@@ -29,6 +29,9 @@ AUTHORS = {"Fingon", "Jerome Haas"}  # exakter Abgleich mit Autorname oder E-Mai
 INCLUDE_FORKS = True
 ALL_BRANCHES = False  # True zählt Squash-Merges doppelt
 EXCLUDE_REPOS = set()  # eigene Repos, deren Commits nicht zählen
+# Fremde Repos, in denen ein Bot gemergte PRs unter eigenem Namen übernimmt. Nur hier
+# zählen die Commits aus dem PR, sonst zählten gestapelte PRs mit Squash doppelt.
+BOT_MERGED_REPOS = {"github/advisory-database"}
 EXCLUDE_FILES = {  # Muster für den Dateinamen ohne Pfad, Groß/Klein egal
     # Lockfiles
     "*.lock", "*.lockb", "*-lock.json", "*-lock.yaml", "*.lock.json",
@@ -269,11 +272,8 @@ def external_commits(token, known):
     commits = {}
     for path, numbers in pulls.items():
         shas = {commit["sha"] for commit in pages(f"{path}/commits", token, author=USER)}
-        for pull_number in numbers:
-            pull = api(f"{path}/pulls/{pull_number}", token)
-            # Manche Repos mergen in einen Zwischenbranch und übernehmen den Inhalt per
-            # Bot. Dann stehen die eigenen Commits nur im PR.
-            if pull["base"]["ref"] != pull["base"]["repo"]["default_branch"]:
+        if path.removeprefix("/repos/") in BOT_MERGED_REPOS:
+            for pull_number in numbers:
                 for commit in pages(f"{path}/pulls/{pull_number}/commits", token):
                     author = commit["commit"]["author"]
                     if author["name"] in AUTHORS or author["email"] in AUTHORS:
