@@ -28,7 +28,7 @@ USER = "Jer0m3"
 AUTHORS = {"Fingon", "Jerome Haas"}  # exakter Abgleich mit Autorname oder E-Mail
 INCLUDE_FORKS = True
 ALL_BRANCHES = False  # True zählt Squash-Merges doppelt
-EXCLUDE_REPOS = {"Jer0m3"}
+EXCLUDE_REPOS = set()  # eigene Repos, deren Commits nicht zählen
 EXCLUDE_FILES = {  # Muster für den Dateinamen ohne Pfad, Groß/Klein egal
     # Lockfiles
     "*.lock", "*.lockb", "*-lock.json", "*-lock.yaml", "*.lock.json",
@@ -88,6 +88,17 @@ def api(path, token, **params):
         time.sleep(wait)
 
 
+def pages(path, token, **params):
+    """Alle Einträge einer seitenweisen API-Liste."""
+    page = 1
+    while True:
+        batch = api(path, token, per_page=100, page=page, **params)
+        yield from batch
+        if len(batch) < 100:
+            return
+        page += 1
+
+
 def list_repos(token, private):
     """Eigene Repos ohne Duplikate; private nur mit STATS_TOKEN."""
     sources = [(f"/users/{USER}/repos", {"type": "owner"})]
@@ -95,13 +106,7 @@ def list_repos(token, private):
         sources.append(("/user/repos", {"affiliation": "owner"}))
     repos = {}
     for path, params in sources:
-        page = 1
-        while True:
-            batch = api(path, token, per_page=100, page=page, **params)
-            repos.update((repo["id"], repo) for repo in batch)
-            if len(batch) < 100:
-                break
-            page += 1
+        repos.update((repo["id"], repo) for repo in pages(path, token, **params))
     selected = [
         repo["full_name"]
         for repo in repos.values()
@@ -114,14 +119,18 @@ def list_repos(token, private):
     return selected
 
 
-def search_count(token, query):
+def search(token, query, **params):
     for wait in (*RETRY_WAITS, None):
-        result = api("/search/issues", token, q=query, per_page=1)
+        result = api("/search/issues", token, q=query, **params)
         if not result["incomplete_results"]:
-            return result["total_count"]
+            return result
         if wait is not None:
             time.sleep(wait)
     raise StatsError("Suchergebnis ist unvollständig")
+
+
+def search_count(token, query):
+    return search(token, query, per_page=1)["total_count"]
 
 
 def git_env(token):
@@ -221,6 +230,58 @@ def repo_commits(full_name, target, env):
     return parse_log(log)
 
 
+def commit_lines(repo_path, sha, token):
+    """(hinzugefügt, entfernt) eines Commits; Merges zählen wie bei git log 0."""
+    added = removed = 0
+    page = 1
+    while True:
+        commit = api(f"{repo_path}/commits/{sha}", token, per_page=100, page=page)
+        if len(commit["parents"]) > 1:
+            return 0, 0
+        files = commit.get("files", [])
+        for file in files:
+            if not excluded(file["filename"]):
+                added += file["additions"]
+                removed += file["deletions"]
+        if len(files) < 100:
+            return added, removed
+        page += 1
+
+
+def external_commits(token, known):
+    """Eigene Commits aus gemergten PRs in fremden öffentlichen Repos.
+
+    Läuft über die API, weil fremde Repos mehrere GB groß sein können. Commits aus
+    `known` (z. B. aus einem synchronisierten Fork) werden nicht noch einmal geholt."""
+    query = f"author:{USER} type:pr is:merged is:public -user:{USER}"
+    pulls = {}
+    page = 1
+    while True:
+        # Die Suche liefert höchstens 1000 Treffer.
+        items = search(token, query, per_page=100, page=page)["items"]
+        for item in items:
+            path = urllib.parse.urlsplit(item["repository_url"]).path
+            pulls.setdefault(path, []).append(item["number"])
+        if len(items) < 100 or page == 10:
+            break
+        page += 1
+
+    commits = {}
+    for path, numbers in pulls.items():
+        shas = {commit["sha"] for commit in pages(f"{path}/commits", token, author=USER)}
+        for pull_number in numbers:
+            pull = api(f"{path}/pulls/{pull_number}", token)
+            # Manche Repos mergen in einen Zwischenbranch und übernehmen den Inhalt per
+            # Bot. Dann stehen die eigenen Commits nur im PR.
+            if pull["base"]["ref"] != pull["base"]["repo"]["default_branch"]:
+                for commit in pages(f"{path}/pulls/{pull_number}/commits", token):
+                    author = commit["commit"]["author"]
+                    if author["name"] in AUTHORS or author["email"] in AUTHORS:
+                        shas.add(commit["sha"])
+        commits.update((sha, commit_lines(path, sha, token)) for sha in shas - known)
+    return commits
+
+
 def collect(token, private):
     # Ohne STATS_TOKEN nur Öffentliches zählen, auch wenn das Token mehr sehen darf.
     scope = "" if private else " is:public"
@@ -234,6 +295,7 @@ def collect(token, private):
     with tempfile.TemporaryDirectory(prefix="stats-") as tmp:
         for index, full_name in enumerate(list_repos(token, private)):
             commits.update(repo_commits(full_name, os.path.join(tmp, str(index)), env))
+    commits.update(external_commits(token, commits.keys()))
     stats["commits"] = len(commits)
     stats["added"] = sum(added for added, _ in commits.values())
     stats["removed"] = sum(removed for _, removed in commits.values())
