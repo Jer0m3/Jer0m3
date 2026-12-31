@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Erzeugt die Stats-Karte (hell und dunkel) für das GitHub-Profil.
+"""Erzeugt die Stats-Karten (hell und dunkel) für das GitHub-Profil.
+
+Jede Zahl ist ein eigenes Bild, weil Links innerhalb eines eingebundenen SVGs auf
+GitHub nicht funktionieren. Die Links stehen im README.
 
 Token kommen nur aus der Umgebung: STATS_TOKEN (optional, zählt private Repos
 mit) oder GITHUB_TOKEN. Action-Logs sind öffentlich, deshalb enthalten Ausgaben
@@ -317,41 +320,39 @@ def cells(stats):
     ]
 
 
-def render(stats, theme):
-    items = cells(stats)
-    # Spalten wachsen mit, damit sich sehr große Zahlen nicht überlappen.
-    col, row = max(180, 19 * max(len(value) for value, _, _ in items)), 76
-    width, height = 3 * col, 2 * row
-    summary = ", ".join(f"{value} {label}" for value, label, _ in items)
-    lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}" role="img" aria-label="{summary}">',
+def card_path(label, theme_name):
+    """Zum Beispiel profile/lines-added-light.svg; das README verweist auf diese Namen."""
+    return OUT_DIR / f"{label.lower().replace(' ', '-')}-{theme_name}.svg"
+
+
+def render(value, label, color, theme, width):
+    return "\n".join([
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="76" '
+        f'viewBox="0 0 {width} 76" role="img" aria-label="{value} {label}">',
         "<style>",
         "text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', "
         "Helvetica, Arial, sans-serif; }",
         ".n { font-size: 28px; font-weight: 600; }",
         f".l {{ font-size: 13px; fill: {theme['label']}; }}",
         "</style>",
-    ]
-    for index, (value, label, color) in enumerate(items):
-        x, y = 4 + index % 3 * col, index // 3 * row
-        lines.append(f'<text class="n" x="{x}" y="{y + 34}" fill="{theme[color]}">{value}</text>')
-        lines.append(f'<text class="l" x="{x}" y="{y + 55}">{label}</text>')
-    lines.append("</svg>")
-    return "\n".join(lines) + "\n"
+        f'<text class="n" x="4" y="34" fill="{theme[color]}">{value}</text>',
+        f'<text class="l" x="4" y="55">{label}</text>',
+        "</svg>",
+    ]) + "\n"
 
 
-def previous_values():
-    """Zahlen der letzten Karte als {Label: Wert}, leer ohne lesbare Karte."""
-    try:
-        svg = (OUT_DIR / "stats-light.svg").read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return {}
-    summary = re.search(r'aria-label="([^"]*)"', svg)
-    if not summary:
-        return {}
-    pairs = re.findall(r"(\d[\d,]*) ([A-Za-z ]+)", summary[1])
-    return {label: int(value.replace(",", "")) for value, label in pairs}
+def previous_values(stats):
+    """Zahlen der letzten Karten als {Label: Wert}; unlesbare Karten fehlen."""
+    old = {}
+    for _, label, _ in cells(stats):
+        try:
+            svg = card_path(label, "light").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        value = re.search(rf'aria-label="\D?(\d[\d,]*) {re.escape(label)}"', svg)
+        if value:
+            old[label] = int(value[1].replace(",", ""))
+    return old
 
 
 def changed_values(old, stats):
@@ -387,15 +388,19 @@ def write_output(changes):
 
 
 def write_cards(stats):
-    """Erst beide Dateien vollständig schreiben, dann beide ersetzen."""
+    """Erst alle Dateien vollständig schreiben, dann alle ersetzen."""
     OUT_DIR.mkdir(exist_ok=True)
+    items = cells(stats)
+    # Alle Karten wachsen gemeinsam mit, damit die Spalten bündig bleiben.
+    width = max(180, 19 * max(len(value) for value, _, _ in items))
     pending = []
     try:
         for name, theme in THEMES.items():
-            target = OUT_DIR / f"stats-{name}.svg"
-            temp = target.with_suffix(".tmp")
-            pending.append((temp, target))
-            temp.write_text(render(stats, theme), encoding="utf-8")
+            for value, label, color in items:
+                target = card_path(label, name)
+                temp = target.with_suffix(".tmp")
+                pending.append((temp, target))
+                temp.write_text(render(value, label, color, theme, width), encoding="utf-8")
         for temp, target in pending:
             temp.replace(target)
     finally:
@@ -410,7 +415,7 @@ def main():
         if not token:
             raise StatsError("Weder STATS_TOKEN noch GITHUB_TOKEN gesetzt")
         stats = collect(token, private=bool(stats_token))
-        changed = changed_values(previous_values(), stats)
+        changed = changed_values(previous_values(stats), stats)
         if os.environ.get("FORCE") != "true":
             check_plausible(changed)
         changes = describe_changes(changed)
