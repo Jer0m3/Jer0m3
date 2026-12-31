@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Karte auch bei stark gefallenen Zahlen schreiben
+        description: Karten auch bei stark gefallenen Zahlen schreiben
         type: boolean
         default: false
 
@@ -29,7 +29,7 @@ jobs:
           # Neuester Stand statt Auslöse-Commit, sonst scheitert der Push bei "Re-run".
           ref: ${{ github.ref_name }}
 
-      - name: Karte erzeugen
+      - name: Karten erzeugen
         id: stats
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -42,7 +42,7 @@ jobs:
           CHANGES: ${{ steps.stats.outputs.changes }}
         run: |
           message="Stats aktualisieren${CHANGES:+: $CHANGES}"
-          git add profile/stats-light.svg profile/stats-dark.svg
+          git add profile
           if git diff --cached --quiet; then
             # GitHub schaltet Zeitpläne nach 60 Tagen ohne Aktivität im Repo ab.
             age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
