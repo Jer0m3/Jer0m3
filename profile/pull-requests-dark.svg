@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="180" height="76" viewBox="0 0 180 76" role="img" aria-label="19 Pull requests">
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="76" viewBox="0 0 180 76" role="img" aria-label="21 Pull requests">
 <style>
 text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }
 .n { font-size: 28px; font-weight: 600; }
 .l { font-size: 13px; fill: #9198a1; }
 </style>
-<text class="n" x="4" y="34" fill="#f0f6fc">19</text>
+<text class="n" x="4" y="34" fill="#f0f6fc">21</text>
 <text class="l" x="4" y="55">Pull requests</text>
 </svg>
